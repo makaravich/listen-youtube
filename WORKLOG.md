@@ -36,6 +36,6 @@
   - Gotcha: re-processing an already *processed* extract_info result in a new YoutubeDL → 403 on stream URLs.
     probe() keeps the raw (`process=False`) result in info["_raw"] and downloads from it.
   - Tested locally: RU track of a 24-dub video, 139 split by copy, parallel encode (duration preserved).
-- In progress: deploy to oracle-arm (`deploy/deploy.sh`) was blocked by the permission check — needs the user's OK.
-- Next step: deploy, then test in Telegram: the EN/RU video from 16.12, a 2–3 h lecture (should be ~download time only).
+- Deployed to oracle-arm 2026-12-17 09:44 UTC, bot started fine.
+- Next step: test in Telegram: the EN/RU video from 16.12, a 2–3 h lecture (should be ~download time only).
 - Blockers: —
