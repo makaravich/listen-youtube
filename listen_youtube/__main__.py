@@ -3,6 +3,7 @@ import asyncio
 import html
 import logging
 import shutil
+import time
 import uuid
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -11,7 +12,7 @@ from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.exceptions import TelegramAPIError, TelegramNetworkError, TelegramRetryAfter, TelegramServerError
 from aiogram.filters import Command, CommandStart
-from aiogram.types import BotCommand, FSInputFile, Message
+from aiogram.types import BotCommand, CallbackQuery, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from . import audio
 from .config import load
@@ -150,6 +151,36 @@ class Status:
             log.warning("status delete failed: %s", e)
 
 
+# Videos waiting for the owner to pick an audio track: token -> request.
+# In memory only: after a restart the buttons just say "expired", the link can be resent.
+pending: dict[str, dict] = {}
+PENDING_TTL = 24 * 3600
+# Stream URLs in a probe result expire after ~6 h; older probes are redone before downloading.
+PROBE_FRESH_SEC = 3 * 3600
+TRACK_CB = "trk"
+
+
+def tracks_keyboard(token: str, tracks: list[audio.Track], show_all: bool) -> InlineKeyboardMarkup:
+    shown = tracks if show_all else [t for t in tracks if t.original or t.priority]
+    rows, row = [], []
+    for t in shown:
+        label = f"⭐ {t.label} (оригинал)" if t.original else t.label
+        btn = InlineKeyboardButton(text=label, callback_data=f"{TRACK_CB}:{token}:{t.lang}")
+        if t.original:
+            rows.append([btn])  # full width, it's the default choice
+            continue
+        row.append(btn)
+        if len(row) == 3:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    hidden = len(tracks) - len(shown)
+    if hidden:
+        rows.append([InlineKeyboardButton(text=f"Другие языки ({hidden})…", callback_data=f"{TRACK_CB}:{token}:*")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
 @dp.message(F.text | F.caption)
 async def on_link(message: Message, bot: Bot) -> None:
     if not allowed(message):
@@ -162,44 +193,113 @@ async def on_link(message: Message, bot: Bot) -> None:
     status = Status(await message.reply("В очереди…" if job_lock.locked() else "Получаю данные о видео…"))
     async with job_lock:
         await status.set("Получаю данные о видео…")
-        work = cfg.work_dir / uuid.uuid4().hex
         try:
-            # The worker thread only writes the latest line; the ticker edits the message at a safe rate.
-            latest = {"text": "Получаю данные о видео…"}
-            ticker = asyncio.create_task(status.follow(latest))
-            try:
-                res = await asyncio.to_thread(audio.download, cfg, url, work, lambda t: latest.__setitem__("text", t))
-            finally:
-                ticker.cancel()
-            await status.set(f"{res.title}\nОтправляю…")
-            thumb = FSInputFile(res.thumbnail) if res.thumbnail else None
-            total = len(res.parts)
-            for i, part in enumerate(res.parts, 1):
-                suffix = f" ({i}/{total})" if total > 1 else ""
-                if total > 1:
-                    await status.set(f"{res.title}\nОтправляю часть {i}/{total}…")
-                caption = f'<a href="{html.escape(res.url)}">{html.escape(res.title)}</a>{suffix}\n{fmt_duration(res.duration)}'
-                if res.bitrate_kbps:
-                    caption += f" · {res.bitrate_kbps} kbps"
-                await with_retries(f"send_audio part {i}/{total}", lambda: bot.send_audio(
-                    message.chat.id,
-                    FSInputFile(part, filename=f"{res.title[:60].replace('/', '_')}{suffix}.m4a"),
-                    caption=caption,
-                    title=res.title + suffix,
-                    performer=res.uploader or None,
-                    duration=res.duration if total == 1 else None,
-                    thumbnail=thumb,
-                    reply_to_message_id=message.message_id,
-                    request_timeout=600,
-                ))
-            await status.delete()
+            info = await asyncio.to_thread(audio.probe, cfg, url)
         except audio.DownloadError as e:
             await report_error(message, status, f"❌ {e}")
+            return
         except Exception:
-            log.exception("failed on %s", url)
+            log.exception("probe failed on %s", url)
             await report_error(message, status, "❌ Что-то сломалось, подробности в логе.")
+            return
+
+        tracks = audio.audio_tracks(info)
+        if not tracks:
+            await run_job(bot, message, status, url, info, None)
+            return
+
+    # Several audio tracks: ask, and free the queue while the owner decides.
+    now = time.time()
+    for k in [k for k, v in pending.items() if now - v["at"] > PENDING_TTL]:
+        del pending[k]
+    token = uuid.uuid4().hex[:10]
+    pending[token] = {"at": now, "message": message, "url": url, "info": info, "tracks": tracks}
+    title = html.escape(info.get("title") or "")
+    try:
+        await status.message.edit_text(
+            f"{title}\n\nВ видео несколько звуковых дорожек ({len(tracks)}). Какую скачать?",
+            reply_markup=tracks_keyboard(token, tracks, show_all=False),
+        )
+    except TelegramAPIError as e:
+        log.warning("cannot show track choice: %s", e)
+        pending.pop(token, None)
+        async with job_lock:
+            await run_job(bot, message, status, url, info, None)
+
+
+@dp.callback_query(F.data.startswith(f"{TRACK_CB}:"))
+async def on_track(cb: CallbackQuery, bot: Bot) -> None:
+    if not cfg.allowed_ids or cb.from_user.id not in cfg.allowed_ids:
+        await cb.answer()
+        return
+    _, token, lang = cb.data.split(":", 2)
+    req = pending.get(token)
+    if req is None:
+        await cb.answer("Кнопки устарели, пришли ссылку ещё раз.", show_alert=True)
+        return
+    if lang == "*":
+        await cb.answer()
+        try:
+            await cb.message.edit_reply_markup(reply_markup=tracks_keyboard(token, req["tracks"], show_all=True))
+        except TelegramAPIError as e:
+            log.warning("cannot expand track list: %s", e)
+        return
+
+    del pending[token]
+    track = next((t for t in req["tracks"] if t.lang == lang), None)
+    await cb.answer(track.label if track else lang)
+    status = Status(cb.message)
+    label = track.label if track else lang
+    await status.set("В очереди…" if job_lock.locked() else f"Дорожка: {label}. Начинаю…")
+    async with job_lock:
+        info = req["info"]
+        if time.time() - info.get("_probed_at", 0) > PROBE_FRESH_SEC:
+            info = None  # stale stream URLs: download() probes again
+        await run_job(bot, req["message"], status, req["url"], info, lang)
+
+
+async def run_job(bot: Bot, message: Message, status: "Status", url: str, info: dict | None, lang: str | None) -> None:
+    """Download, fit and send. Call under job_lock."""
+    work = cfg.work_dir / uuid.uuid4().hex
+    try:
+        # The worker thread only writes the latest line; the ticker edits the message at a safe rate.
+        latest = {"text": status.text or "Скачиваю…"}
+        ticker = asyncio.create_task(status.follow(latest))
+        try:
+            res = await asyncio.to_thread(
+                audio.download, cfg, url, work, lambda t: latest.__setitem__("text", t), info, lang,
+            )
         finally:
-            shutil.rmtree(work, ignore_errors=True)
+            ticker.cancel()
+        await status.set(f"{res.title}\nОтправляю…")
+        thumb = FSInputFile(res.thumbnail) if res.thumbnail else None
+        total = len(res.parts)
+        for i, part in enumerate(res.parts, 1):
+            suffix = f" ({i}/{total})" if total > 1 else ""
+            if total > 1:
+                await status.set(f"{res.title}\nОтправляю часть {i}/{total}…")
+            caption = f'<a href="{html.escape(res.url)}">{html.escape(res.title)}</a>{suffix}\n{fmt_duration(res.duration)}'
+            if res.bitrate_kbps:
+                caption += f" · {res.bitrate_kbps} kbps"
+            await with_retries(f"send_audio part {i}/{total}", lambda: bot.send_audio(
+                message.chat.id,
+                FSInputFile(part, filename=f"{res.title[:60].replace('/', '_')}{suffix}.m4a"),
+                caption=caption,
+                title=res.title + suffix,
+                performer=res.uploader or None,
+                duration=res.duration if total == 1 else None,
+                thumbnail=thumb,
+                reply_to_message_id=message.message_id,
+                request_timeout=600,
+            ))
+        await status.delete()
+    except audio.DownloadError as e:
+        await report_error(message, status, f"❌ {e}")
+    except Exception:
+        log.exception("failed on %s", url)
+        await report_error(message, status, "❌ Что-то сломалось, подробности в логе.")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
 
 
 async def main() -> None:
