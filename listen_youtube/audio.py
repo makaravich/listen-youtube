@@ -165,6 +165,27 @@ def _map_error(e: Exception) -> DownloadError:
     return DownloadError(f"yt-dlp: {msg.removeprefix('ERROR: ')[:400]}")
 
 
+def _copy_info(obj):
+    """Deep-copy an extractor result, sharing what cannot be copied.
+
+    Right after a stream ends YouTube serves the recording as live_status=post_live, and yt-dlp
+    builds those formats with lazily generated fragment lists (a LazyList over a generator).
+    copy.deepcopy dies on them with "cannot pickle 'generator' object" — every link to a
+    just-finished stream failed that way until YouTube finished processing it (2026-12-27).
+    Containers are copied, so processing one copy never mutates the other; the lazy leaves are
+    shared, which is safe: a LazyList caches what it has produced and a generator function is
+    simply called again.
+    """
+    if isinstance(obj, dict):
+        return {k: _copy_info(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_copy_info(v) for v in obj]
+    try:
+        return copy.deepcopy(obj)
+    except TypeError:
+        return obj
+
+
 def probe(cfg: Config, url: str) -> dict:
     """Blocking. Fetch metadata and the format list, download nothing.
 
@@ -176,11 +197,13 @@ def probe(cfg: Config, url: str) -> dict:
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
             raw = ydl.extract_info(url, download=False, process=False)
-            info = ydl.process_ie_result(copy.deepcopy(raw), download=False)
+            info = ydl.process_ie_result(_copy_info(raw), download=False)
     except yt_dlp.utils.DownloadError as e:
         raise _map_error(e) from e
     if info.get("is_live"):
         raise DownloadError("Прямую трансляцию скачать нельзя, дождись записи.")
+    if info.get("live_status") == "post_live":
+        log.info("post_live recording (YouTube still processing it): %s", url)
     info["_raw"] = raw
     info["_probed_at"] = time.time()
     return info
@@ -301,7 +324,7 @@ def download(cfg: Config, url: str, out_dir: Path, progress: Progress = _noop,
     log.info("format %s (lang=%s) for %s", fmt, lang, url)
     try:
         with yt_dlp.YoutubeDL(_ydl_opts(cfg, out_dir, progress, fmt)) as ydl:
-            info = ydl.process_ie_result(copy.deepcopy(info["_raw"]), download=True)
+            info = ydl.process_ie_result(_copy_info(info["_raw"]), download=True)
     except yt_dlp.utils.DownloadError as e:
         raise _map_error(e) from e
 
