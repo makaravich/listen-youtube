@@ -39,3 +39,9 @@
 - Deployed to oracle-arm 2026-12-17 09:44 UTC, bot started fine.
 - Next step: test in Telegram: the EN/RU video from 16.12, a 2–3 h lecture (should be ~download time only).
 - Blockers: —
+
+## 2026-12-28
+- Done: ссылки на только что закончившийся эфир (youtube.com/live/GZ93IDnm7gI, 27–28.12) падали в probe с `TypeError: cannot pickle 'generator' object`. Причина: пока YouTube обрабатывает запись (live_status=post_live), yt-dlp строит форматы с ленивыми фрагментами (LazyList над генератором), а `copy.deepcopy(raw)` их не копирует. Заменено на `_copy_info` (контейнеры копируются, ленивые листья общие). Проверено на модели и обычной загрузкой на проде.
+- In progress: —
+- Next step: на следующем свежем эфире убедиться, что post_live реально качается (по фрагментам, через DEFAULT_FORMAT — прямых аудиоформатов в этом состоянии нет). Записи длиннее 2 ч в post_live yt-dlp отдаёт только последние ~2 ч.
+- Blockers: —
